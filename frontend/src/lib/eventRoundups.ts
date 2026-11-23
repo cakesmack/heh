@@ -10,6 +10,13 @@ export interface RoundupCandidate {
 export interface RoundupShortlist { start: string; end: string; location_name?: string | null; candidates: RoundupCandidate[]; diagnostics?: Record<string, number> | null }
 
 // London calendar arithmetic, independent of the admin computer's timezone/DST.
+export function currentMondayWindow(now = new Date()) {
+  const day = new Date(`${londonDisplayDay(now)}T00:00:00Z`);
+  day.setUTCDate(day.getUTCDate() - ((day.getUTCDay() + 6) % 7));
+  const start = day.toISOString().slice(0, 10);
+  day.setUTCDate(day.getUTCDate() + 7);
+  return { start, end: day.toISOString().slice(0, 10) };
+}
 export function upcomingMondayWindow(now = new Date()) {
   const day = new Date(`${londonDisplayDay(now)}T00:00:00Z`);
   day.setUTCDate(day.getUTCDate() + ((8 - day.getUTCDay()) % 7 || 7));

@@ -6,7 +6,134 @@ const path = require('node:path');
 const ts = require('typescript');
 require.extensions['.ts'] = (module, filename) => module._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText, filename);
 const helpers = require('../src/lib/eventRoundups.ts');
-const { upcomingMondayWindow, monthWindow, roundupRangeLabel, toggleRoundupSelection, moveRoundupSelection, posterCategoryColor } = helpers;
+const { currentMondayWindow, upcomingMondayWindow, monthWindow, roundupRangeLabel, toggleRoundupSelection, moveRoundupSelection, posterCategoryColor } = helpers;
+
+for (const [name, instant] of [
+  ['Monday midnight', '2026-11-23T00:00:00Z'],
+  ['Monday afternoon', '2026-11-23T12:00:00Z'],
+  ['mid-week', '2026-11-26T12:00:00Z'],
+  ['Sunday', '2026-11-29T23:59:59Z'],
+]) {
+  test(`${name}: Highlands Weekly uses the current Monday and following Monday exclusive`, () => {
+    assert.deepEqual(currentMondayWindow(new Date(instant)), { start: '2026-11-23', end: '2026-11-30' });
+  });
+}
+
+test('current week follows London midnight and calendar days across BST/GMT transitions', () => {
+  for (const [instant, start, end] of [
+    ['2026-03-29T00:30:00Z', '2026-03-23', '2026-03-30'],
+    ['2026-03-29T23:30:00Z', '2026-03-30', '2026-04-06'], // Already Monday in BST.
+    ['2026-10-24T23:30:00Z', '2026-10-19', '2026-10-26'],
+    ['2026-10-25T23:30:00Z', '2026-10-19', '2026-10-26'], // Still Sunday in GMT.
+    ['2026-10-26T00:00:00Z', '2026-10-26', '2026-11-02'],
+    ['2027-01-01T12:00:00Z', '2026-12-28', '2027-01-04'],
+  ]) assert.deepEqual(currentMondayWindow(new Date(instant)), { start, end });
+});
+
+test('weekly defaults are independent of the computer timezone', () => {
+  const before = process.env.TZ;
+  try {
+    for (const timezone of ['America/Los_Angeles', 'Asia/Tokyo', 'Europe/London']) {
+      process.env.TZ = timezone;
+      assert.deepEqual(currentMondayWindow(new Date('2026-11-23T00:30:00Z')), { start: '2026-11-23', end: '2026-11-30' });
+      assert.deepEqual(currentMondayWindow(new Date('2026-07-05T23:30:00Z')), { start: '2026-07-06', end: '2026-07-13' });
+    }
+  } finally {
+    if (before === undefined) delete process.env.TZ;
+    else process.env.TZ = before;
+  }
+});
+
+// Exercise the real controlled form and API client without browser/DOM/export work.
+function dateForm() {
+  const api = require('../src/lib/api.ts');
+  const hooks = [];
+  let cursor = 0, effects = [];
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
+    useState(initial) {
+      const index = cursor++;
+      if (!(index in hooks)) hooks[index] = typeof initial === 'function' ? initial() : initial;
+      return [hooks[index], value => { hooks[index] = typeof value === 'function' ? value(hooks[index]) : value; }];
+    },
+    useRef(initial) {
+      const index = cursor++;
+      if (!(index in hooks)) hooks[index] = { current: initial };
+      return hooks[index];
+    },
+    useEffect(effect, dependencies) {
+      const index = cursor++;
+      if (!hooks[index] || dependencies.some((value, i) => !Object.is(value, hooks[index][i]))) effects.push(effect);
+      hooks[index] = dependencies;
+    },
+  };
+  const fixed = new Date('2026-11-23T12:00:00Z');
+  const module = { exports: {} };
+  const code = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../src/pages/admin/event-roundups.tsx'), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React, esModuleInterop: true },
+  }).outputText;
+  vm.runInNewContext(code, { module, exports: module.exports, React: react, require(name) {
+    if (name === 'react') return react;
+    if (name === '@/lib/api') return { adminAPI: api.adminAPI, locationsAPI: { list: async () => [] } };
+    if (name === '@/lib/eventRoundups') return { ...helpers,
+      currentMondayWindow: () => currentMondayWindow(fixed), upcomingMondayWindow: () => upcomingMondayWindow(fixed) };
+    if (name === '@/lib/eventDateDisplay') return require('../src/lib/eventDateDisplay.ts');
+    if (name === 'html-to-image') return {};
+    if (name.includes('AdminGuard') || name.includes('AdminLayout')) return 'admin-container';
+    if (name.includes('RoundupPoster')) return { RoundupImage: 'img', RoundupPoster: 'poster' };
+    throw new Error(name);
+  } });
+  function expand(node) {
+    if (Array.isArray(node)) return node.flatMap(expand);
+    if (!node || typeof node !== 'object') return [];
+    if (typeof node.type === 'function') return expand(node.type(node.props));
+    return [node, ...expand(node.props?.children)];
+  }
+  return () => {
+    cursor = 0; effects = [];
+    const nodes = expand(module.exports.default({}));
+    effects.forEach(effect => effect());
+    return nodes;
+  };
+}
+
+for (const [field, entered] of [['start', '2026-11-19'], ['end', '2026-12-02']]) {
+  test(`manual ${field} remains editable and Find top 20 sends its exact selected value`, async () => {
+    const render = dateForm();
+    let dates = render().filter(node => node.type === 'input' && node.props.type === 'date');
+    assert.deepEqual(dates.map(node => node.props.value), ['2026-11-23', '2026-11-30']);
+    dates.forEach(node => assert.ok(!node.props.readOnly && !node.props.disabled));
+    const input = dates[field === 'start' ? 0 : 1];
+    input.props.onChange({ target: { value: entered } });
+    render();
+    let nodes = render();
+    dates = nodes.filter(node => node.type === 'input' && node.props.type === 'date');
+    const expected = field === 'start' ? [entered, '2026-11-30'] : ['2026-11-23', entered];
+    assert.deepEqual(dates.map(node => node.props.value), expected);
+    let request;
+    const before = global.fetch;
+    global.fetch = async url => { request = new URL(url); return { ok: true, status: 200, json: async () => ({ candidates: [] }) }; };
+    try {
+      await nodes.find(node => node.type === 'button' && node.props.children.includes('Find top 20')).props.onClick();
+      assert.equal(request.searchParams.get('start'), `${expected[0]}T00:00:00`);
+      assert.equal(request.searchParams.get('end'), `${expected[1]}T00:00:00`);
+      assert.equal(request.searchParams.has('location_id'), false);
+      assert.deepEqual(render().filter(node => node.type === 'input' && node.props.type === 'date').map(node => node.props.value), expected);
+    } finally { global.fetch = before; }
+  });
+}
+
+test('type changes retain location defaults/month shortcut and restore the current weekly range', () => {
+  const render = dateForm();
+  const dates = () => render().filter(node => node.type === 'input' && node.props.type === 'date').map(node => node.props.value);
+  const type = () => render().find(node => node.type === 'select' && ['weekly', 'location'].includes(node.props.value));
+  type().props.onChange({ target: { value: 'location' } });
+  assert.deepEqual(dates(), ['2026-11-30', '2026-12-07']);
+  render().find(node => node.type === 'input' && node.props.type === 'month').props.onChange({ target: { value: '2028-02' } });
+  assert.deepEqual(dates(), ['2028-02-01', '2028-03-01']);
+  type().props.onChange({ target: { value: 'weekly' } });
+  assert.deepEqual(dates(), ['2026-11-23', '2026-11-30']);
+});
 
 test('venue recommendations count IDs, not names, and never alter selections', () => {
   const candidate = id => ({ id, venues: [{ id: 'eden', name: 'Eden Court' }] });
@@ -65,7 +192,7 @@ test('real location selection warning does not block preview or its download act
   assert.doesNotMatch(JSON.stringify(render()), /Three selected events are from Eden Court/);
 });
 
-test('Sunday weekly window is upcoming Monday through next Monday exclusive', () => {
+test('location default retains upcoming Monday through next Monday exclusive', () => {
   assert.deepEqual(upcomingMondayWindow(new Date('2026-10-18T10:00:00Z')), { start: '2026-10-19', end: '2026-10-26' });
   assert.deepEqual(upcomingMondayWindow(new Date('2026-10-19T12:00:00Z')), { start: '2026-10-26', end: '2026-11-02' });
   assert.deepEqual(upcomingMondayWindow(new Date('2026-10-25T12:00:00Z')), { start: '2026-10-26', end: '2026-11-02' });

@@ -5,12 +5,12 @@ import AdminLayout from '@/components/admin/AdminLayout';
 import { RoundupImage, RoundupPoster, type RoundupPosterData } from '@/components/admin/RoundupPoster';
 import { adminAPI, locationsAPI } from '@/lib/api';
 import { formatDisplayDate } from '@/lib/eventDateDisplay';
-import { monthWindow, moveRoundupSelection, posterCategoryColor, roundupRangeLabel, roundupVenueWarnings, toggleRoundupSelection, upcomingMondayWindow, type RoundupCandidate } from '@/lib/eventRoundups';
+import { currentMondayWindow, monthWindow, moveRoundupSelection, posterCategoryColor, roundupRangeLabel, roundupVenueWarnings, toggleRoundupSelection, upcomingMondayWindow, type RoundupCandidate } from '@/lib/eventRoundups';
 
 // Kept inside AdminGuard so unauthorised visits do not load admin data.
 function RoundupTool() {
   const [mode, setMode] = useState<'weekly' | 'location'>('weekly');
-  const [range, setRange] = useState(upcomingMondayWindow);
+  const [range, setRange] = useState(currentMondayWindow);
   const [locationId, setLocationId] = useState('');
   const [locations, setLocations] = useState<{ id: number; name: string }[]>([]);
   const [candidates, setCandidates] = useState<RoundupCandidate[]>([]);
@@ -88,15 +88,15 @@ function RoundupTool() {
   return <AdminLayout title="Popular Events Posters">
     <p className="text-gray-600 mb-5">Build an editorial roundup from the top 20 public events. Nothing is posted automatically.</p>
     <fieldset disabled={exporting} className="bg-white rounded-xl border p-4 flex flex-wrap items-end gap-4 mb-4">
-      <label className="grid gap-1 text-sm font-medium">Roundup type<select className={control} value={mode} onChange={event => { reset(); setMode(event.target.value as typeof mode); setRange(upcomingMondayWindow()); }}>
+      <label className="grid gap-1 text-sm font-medium">Roundup type<select className={control} value={mode} onChange={event => { reset(); setMode(event.target.value as typeof mode); setRange(event.target.value === 'weekly' ? currentMondayWindow() : upcomingMondayWindow()); }}>
         <option value="weekly">Highlands Weekly</option><option value="location">Location Roundup</option>
       </select></label>
       {mode === 'location' && <>
         <label className="grid gap-1 text-sm font-medium">Location<select className={control} value={locationId} onChange={event => { reset(); setLocationId(event.target.value); }}><option value="">Choose location</option>{locations.map(location => <option key={location.id} value={location.id}>{location.name}</option>)}</select></label>
         <label className="grid gap-1 text-sm font-medium">Set a month<input className={control} type="month" onChange={event => { if (event.target.value) { reset(); setRange(monthWindow(event.target.value)); } }} /></label>
       </>}
-      <label className="grid gap-1 text-sm font-medium">Start (London)<input className={control} type="date" value={range.start} readOnly={mode === 'weekly'} onChange={event => { reset(); setRange(previous => ({ ...previous, start: event.target.value })); }} /></label>
-      <label className="grid gap-1 text-sm font-medium">End (exclusive)<input className={control} type="date" value={range.end} readOnly={mode === 'weekly'} onChange={event => { reset(); setRange(previous => ({ ...previous, end: event.target.value })); }} /></label>
+      <label className="grid gap-1 text-sm font-medium">Start (London)<input className={control} type="date" value={range.start} onChange={event => { const value = event.target.value; reset(); setRange(previous => ({ ...previous, start: value })); }} /></label>
+      <label className="grid gap-1 text-sm font-medium">End (exclusive)<input className={control} type="date" value={range.end} onChange={event => { const value = event.target.value; reset(); setRange(previous => ({ ...previous, end: value })); }} /></label>
       <button type="button" className="bg-emerald-800 text-white rounded-lg px-4 py-2 disabled:opacity-50" disabled={loading} onClick={load}>{loading ? 'Loading…' : 'Find top 20'}</button>
       <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={diagnosticsEnabled} onChange={event => { setDiagnosticsEnabled(event.target.checked); setDiagnostics(null); }} />Temporary diagnostic counts</label>
     </fieldset>
