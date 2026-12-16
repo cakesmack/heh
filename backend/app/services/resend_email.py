@@ -1,8 +1,22 @@
 from __future__ import annotations
+import logging
+from html import escape
 from typing import Any, Dict, List, Optional, Union, Tuple
 
 from app.core.config import settings
 from app.services.email_service import smart_email_service, EmailType
+
+logger = logging.getLogger(__name__)
+
+
+async def send_admin_notification(send, **kwargs) -> None:
+    """Keep notification failures separate from the committed signup or event."""
+    try:
+        if not await send(**kwargs):
+            logger.error("Admin notification delivery failed for %s", send.__name__)
+    except Exception as exc:
+        logger.error("Admin notification failed for %s (%s)", send.__name__, type(exc).__name__)
+
 
 class ResendEmailService:
     """Email service abstraction using SmartEmailService."""
@@ -995,26 +1009,23 @@ class ResendEmailService:
             html_content=html_content
         )
 
-    async def send_new_user_notification(self, user_email: str, username: str) -> bool:
+    async def send_new_user_notification(self, user_id: str, username: str) -> bool:
         """Notify admin about a new user signup."""
-        if not settings.ADMIN_EMAIL:
-            return True
-        
-        subject = f"New User Signup: {username or user_email}"
+        subject = "New Highland Events Hub user signup"
         html_content = f"""
         <div style="font-family: sans-serif; padding: 20px;">
             <h2>New User Signup</h2>
             <p>A new user has registered on Highland Events Hub:</p>
             <ul>
-                <li><strong>Username:</strong> {username or 'N/A'}</li>
-                <li><strong>Email:</strong> {user_email}</li>
+                <li><strong>Username:</strong> {escape(username or 'N/A')}</li>
+                <li><strong>User ID:</strong> {escape(user_id)}</li>
             </ul>
-            <p><a href="{settings.FRONTEND_URL}/admin/users">View User Management</a></p>
+            <p><a href="{settings.FRONTEND_URL.rstrip('/')}/admin/users">View User Management</a></p>
         </div>
         """
         return await smart_email_service.send_smart_email(
             email_type=EmailType.MODERATION,
-            to=settings.ADMIN_EMAIL,
+            to=settings.ADMIN_EMAIL or "contact@highlandeventshub.co.uk",
             subject=subject,
             html_content=html_content
         )
@@ -1032,7 +1043,11 @@ class ResendEmailService:
         """Notify admin about a newly published event."""
         admin_target = settings.ADMIN_EMAIL or "contact@highlandeventshub.co.uk"
         subject_prefix = "[🎟️ TICKETED] " if is_ticketing_enabled else ""
-        subject = f"{subject_prefix}New Event Published: {event_title}"
+        subject = f"{subject_prefix}New Event Published: {' '.join(event_title.splitlines())}"
+        event_title = escape(event_title)
+        organizer_name = escape(organizer_name)
+        venue_name = escape(venue_name or "TBD")
+        user_email = escape(user_email or "N/A")
         ticketed_str = "Yes (Native Ticketing)" if is_ticketing_enabled else "No"
         live_url = f"{settings.FRONTEND_URL.rstrip('/')}/events/{event_id}"
         admin_edit_url = f"{settings.FRONTEND_URL.rstrip('/')}/admin/events?search={event_id}"
@@ -1041,6 +1056,7 @@ class ResendEmailService:
         <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 24px; color: #1f2937; max-width: 600px; margin: 0 auto; border: 1px solid #e5e7eb; rounded: 12px;">
             <h2 style="color: #065f46; margin-top: 0;">🎉 New Event Published</h2>
             <p>A new event has been published live to the platform:</p>
+            <p>Event ID: {event_id}</p>
             <table style="width: 100%; border-collapse: collapse; margin: 16px 0;">
                 <tr><td style="padding: 6px 0; font-weight: bold; color: #4b5563;">Title:</td><td style="padding: 6px 0;">{event_title}</td></tr>
                 <tr><td style="padding: 6px 0; font-weight: bold; color: #4b5563;">Date/Time:</td><td style="padding: 6px 0;">{date_time_str}</td></tr>
@@ -1072,15 +1088,17 @@ class ResendEmailService:
     ) -> bool:
         """Notify admin when an event triggers moderation filters and is quarantined in pending_review."""
         admin_target = settings.ADMIN_EMAIL or "contact@highlandeventshub.co.uk"
-        subject = f"⚠️ Event Flagged for Moderation: {event_title}"
+        subject = f"⚠️ Event Flagged for Moderation: {' '.join(event_title.splitlines())}"
+        organizer_name = escape(organizer_name or "N/A")
+        user_email = escape(user_email or "N/A")
         review_url = f"{settings.FRONTEND_URL.rstrip('/')}/admin/moderation"
 
         html_content = f"""
         <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 24px; color: #1f2937; max-width: 600px; margin: 0 auto; border: 1px solid #fee2e2; border-left: 6px solid #ef4444; border-radius: 12px; background: #fffaf0;">
             <h2 style="color: #991b1b; margin-top: 0;">⚠️ Event Flagged for Moderation</h2>
-            <p>The event <strong>{event_title}</strong> has triggered the automated content filter and is currently held in <code>pending_review</code> quarantine.</p>
+            <p>The event <strong>{escape(event_title)}</strong> is currently held in <code>pending_review</code> quarantine.</p>
             <div style="background: #fee2e2; border-radius: 8px; padding: 12px; margin: 16px 0;">
-                <p style="margin: 0; color: #991b1b;"><strong>Flagged Reason / Keywords:</strong> {reason}</p>
+                <p style="margin: 0; color: #991b1b;"><strong>Flagged Reason / Keywords:</strong> {escape(reason)}</p>
             </div>
             <table style="width: 100%; border-collapse: collapse; margin: 16px 0;">
                 <tr><td style="padding: 6px 0; font-weight: bold; color: #4b5563;">Event ID:</td><td style="padding: 6px 0; font-family: monospace;">{event_id}</td></tr>

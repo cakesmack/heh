@@ -47,7 +47,7 @@ from app.schemas.venue import VenueResponse
 from app.services.geolocation import calculate_geohash, haversine_distance, get_bounding_box
 from app.utils.price_age_parser import parse_price_input, parse_age_input, derive_event_price_from_tiers
 from app.services.notifications import notification_service
-from app.services.resend_email import resend_email_service
+from app.services.resend_email import resend_email_service, send_admin_notification
 from app.services.recurrence import generate_recurring_instances
 from app.services.moderation import check_content_with_reason
 from app.utils.pii import mask_email
@@ -1850,8 +1850,22 @@ async def create_event(
         except Exception as e:
             logger.error(f"Error generating instances for {new_event.id}: {e}")
 
-    # User confirmations remain; admins review submissions in the database-backed queue.
+    # Only the submitted parent passes through this endpoint. Snapshot task data
+    # here so delivery never needs the request's database session.
+    admin_details = dict(
+        event_title=new_event.title,
+        event_id=str(new_event.id),
+        organizer_name=(organizer_profile.name if organizer_profile_id_normalized else None)
+        or current_user.username or "Organizer",
+        user_email=current_user.email,
+    )
     if new_event.status == "published":
+        admin_send = resend_email_service.send_new_event_notification
+        admin_details.update(
+            date_time_str=new_event.date_start.strftime("%d %b %Y, %H:%M"),
+            venue_name=venue.name if venue_id_normalized else new_event.location_name,
+            is_ticketing_enabled=bool(new_event.is_ticketing_enabled),
+        )
         # 1. User Confirmation Email
         if current_user.email:
             try:
@@ -1868,11 +1882,18 @@ async def create_event(
         
     else:
         # Event is Quarantined for Moderation (status == 'pending_review')
+        admin_send = resend_email_service.send_event_quarantined_alert
+        admin_details["reason"] = new_event.moderation_reason or "Automated moderation review"
         if current_user.email:
             try:
                 notification_service.notify_event_submission(current_user.email, new_event.title)
             except Exception as e:
                 logger.error(f"Error sending submission pending notification: {e}")
+
+    if background_tasks is not None:
+        background_tasks.add_task(send_admin_notification, admin_send, **admin_details)
+    else:
+        await send_admin_notification(admin_send, **admin_details)
 
     return build_event_response(new_event, session, current_user=current_user)
 

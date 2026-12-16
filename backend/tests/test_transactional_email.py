@@ -1,9 +1,9 @@
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiosmtplib.errors import SMTPAuthenticationError
-from fastapi import BackgroundTasks, Request
+from fastapi import BackgroundTasks, HTTPException, Request
 
 from app.api.auth import ForgotPasswordRequest, forgot_password, register
 from app.api import auth, events
@@ -155,9 +155,12 @@ def test_campaign_email_retains_its_separate_smtp_settings(transactional_service
     }
 
 
-def test_signup_only_sends_welcome_to_new_user(transactional_service, monkeypatch):
+@pytest.mark.parametrize("failure", [False, True])
+def test_signup_sends_welcome_and_one_admin_alert(transactional_service, monkeypatch, failure, caplog):
     _, smtp_send = transactional_service
-    monkeypatch.setattr(settings, "ADMIN_EMAIL", "contact@highlandeventshub.co.uk")
+    monkeypatch.setattr(settings, "ADMIN_EMAIL", "admin@example.com")
+    if failure:
+        smtp_send.side_effect = [({}, "Ok welcome"), TimeoutError()]
     monkeypatch.setattr(auth, "hash_password", lambda password: "test-hash")
     session = Mock()
     session.exec.return_value.first.return_value = None
@@ -167,18 +170,59 @@ def test_signup_only_sends_welcome_to_new_user(transactional_service, monkeypatc
         request, UserCreate(email=RECIPIENT, password="GoodPassword123!"), tasks, session
     ))
     assert response.user.email == RECIPIENT
-    assert len(tasks.tasks) == 1
-    task = tasks.tasks[0]
-    assert task.func == resend_email.resend_email_service.send_welcome
-    assert run_mocked(task.func(*task.args, **task.kwargs))
-    smtp_send.assert_awaited_once()
-    assert smtp_send.call_args.args[0]["To"] == RECIPIENT
+    run_mocked(tasks())
+    welcome, alert = smtp_send.await_args_list
+    assert welcome.args[0]["To"] == RECIPIENT
+    assert "Welcome to Highland Events Hub" in welcome.args[0].get_content()
+    message = alert.args[0]
+    assert message["To"] == "admin@example.com"
+    assert message["Subject"] == "New Highland Events Hub user signup"
+    assert response.user.id.hex in message.get_content()
+    assert RECIPIENT not in message.get_content()
+    assert alert.kwargs == welcome.kwargs
+    if failure:
+        assert "Admin notification delivery failed" in caplog.text
+        session.rollback.assert_not_called()
+
+    session.exec.return_value.first.return_value = session.add.call_args_list[0].args[0]
+    retry_tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as rejected:
+        run_mocked(register.__wrapped__(
+            request, UserCreate(email=RECIPIENT, password="GoodPassword123!"), retry_tasks, session
+        ))
+    assert rejected.value.status_code == 400
+    assert not retry_tasks.tasks
+    monkeypatch.setattr(auth, "verify_password", lambda *args: True)
+    auth.login.__wrapped__(request, auth.UserLogin(email=RECIPIENT, password="test"), session)
+    assert smtp_send.await_count == 2
+
+
+def test_google_signup_only_notifies_on_first_login(transactional_service, monkeypatch):
+    _, smtp_send = transactional_service
+    monkeypatch.setattr(settings, "ADMIN_EMAIL", None)
+    client = AsyncMock()
+    client.__aenter__.return_value.get.return_value = Mock(
+        status_code=200, json=lambda: {"email": RECIPIENT}
+    )
+    monkeypatch.setattr(auth.httpx, "AsyncClient", lambda: client)
+    session = Mock()
+    session.exec.return_value.first.return_value = None
+    for _ in range(2):
+        tasks = BackgroundTasks()
+        run_mocked(auth.google_login.__wrapped__(
+            Request({"type": "http"}), auth.GoogleTokenRequest(token="test"), tasks, session
+        ))
+        run_mocked(tasks())
+        session.exec.return_value.first.return_value = session.add.call_args_list[0].args[0]
+    assert [call.args[0]["To"] for call in smtp_send.await_args_list] == [
+        RECIPIENT, "contact@highlandeventshub.co.uk"
+    ]
 
 
 @pytest.mark.parametrize("background", [True, False])
-@pytest.mark.parametrize("moderation", ["published", "profanity", "duplicate"])
-def test_event_submission_keeps_user_confirmation_and_queue_without_admin_mail(
-    transactional_service, monkeypatch, moderation, background
+@pytest.mark.parametrize("moderation", ["published", "profanity", "duplicate", "service_error"])
+def test_event_submission_sends_one_admin_alert_and_keeps_confirmation_and_queue(
+    transactional_service, monkeypatch, moderation, background, caplog
 ):
     from app.services import duplicate_detection
 
@@ -192,6 +236,9 @@ def test_event_submission_keeps_user_confirmation_and_queue_without_admin_mail(
         "flagged": moderation == "profanity", "reason": "Test moderation", "detected_word": "test"
     })
     pending_notice = Mock()
+    if moderation == "service_error":
+        monkeypatch.setattr(resend_email.resend_email_service, "send_new_event_notification",
+                            AsyncMock(side_effect=RuntimeError("private details")))
     monkeypatch.setattr(events.notification_service, "notify_event_submission", pending_notice)
     session = Mock()
     session.exec.return_value.first.return_value = None
@@ -206,24 +253,44 @@ def test_event_submission_keeps_user_confirmation_and_queue_without_admin_mail(
         Request({"type": "http", "method": "POST", "path": "/api/events"}),
         payload, user, session, tasks,
     ))
-    if tasks:
-        assert tasks.tasks == []
+    if tasks is not None:
+        run_mocked(tasks())
+    session.commit.assert_called()
+    session.rollback.assert_not_called()
+    messages = [call.args[0] for call in smtp_send.await_args_list]
+    if moderation == "service_error":
+        assert event.status == "published"
+        assert "Admin notification failed" in caplog.text
+        assert "private details" not in caplog.text
+        assert len(messages) == 1 and messages[0]["To"] == RECIPIENT
+        return
+    alert = messages[-1]
+    assert alert["To"] == "contact@highlandeventshub.co.uk"
+    assert alert["From"] == "transactional@example.com"
+    assert alert["Reply-To"] == settings.TRANSACTIONAL_REPLY_TO_ADDRESS
+    assert alert["X-SES-CONFIGURATION-SET"] == "test-transactional"
+    assert event.title in alert["Subject"]
+    assert event.id in alert.get_content()
     if moderation == "published":
         assert event.status == "published"
-        smtp_send.assert_awaited_once()
-        assert smtp_send.call_args.args[0]["To"] == RECIPIENT
-        assert smtp_send.call_args.args[0]["Subject"] == "Your event is live!"
-        assert event.title in smtp_send.call_args.args[0].get_content()
+        assert len(messages) == 2
+        assert messages[0]["To"] == RECIPIENT
+        assert messages[0]["Subject"] == "Your event is live!"
+        assert event.title in messages[0].get_content()
+        assert "New Event Published" in alert["Subject"]
+        assert "/admin/events" in alert.get_content()
         pending_notice.assert_not_called()
     else:
         assert event.status == "pending_review"
         pending_notice.assert_called_once_with(RECIPIENT, event.title)
-        smtp_send.assert_not_awaited()
+        smtp_send.assert_awaited_once()
+        assert "pending_review" in alert.get_content()
+        assert event.moderation_reason in alert.get_content()
+        assert "/admin/moderation" in alert.get_content()
         reports = [call.args[0] for call in session.add.call_args_list if isinstance(call.args[0], Report)]
         assert len(reports) == 1
         assert reports[0].target_id == event.id
         assert reports[0].status == "pending"
-    session.commit.assert_called()
 
 
 def test_transactional_sender_and_optional_reply_to(transactional_service, monkeypatch):

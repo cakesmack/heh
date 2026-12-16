@@ -100,7 +100,9 @@ def test_first_time_organizer_update_triggers_review_and_report(client: TestClie
 
     mock_mod_notify = AsyncMock(return_value=True)
 
-    with patch.object(resend_email_service, 'send_moderation_required_notification', mock_mod_notify):
+    with patch.object(resend_email_service, 'send_moderation_required_notification', mock_mod_notify), \
+         patch.object(resend_email_service, 'send_new_event_notification') as published, \
+         patch.object(resend_email_service, 'send_event_quarantined_alert') as quarantined:
         res = client.put(f'/api/events/{event.id}', json={
             'title': 'Tablet Weaving Workshop with Sarah Mawson (Updated)',
             'description': 'Updated details: learn advanced tablet weaving patterns.'
@@ -112,6 +114,8 @@ def test_first_time_organizer_update_triggers_review_and_report(client: TestClie
     assert updated_event.moderation_reason == 'First-time organizer account creation review'
 
     mock_mod_notify.assert_not_awaited()
+    published.assert_not_awaited()
+    quarantined.assert_not_awaited()
 
     # Check that Report record was created in the database
     reports = test_db.exec(
@@ -222,7 +226,7 @@ def test_profanity_event_creates_report_in_queue(client: TestClient, test_db: Se
         })
 
     assert res.status_code == 201, res.text
-    mock_send_quarantined.assert_not_awaited()
+    mock_send_quarantined.assert_awaited_once()
     data = res.json()
     created_id = data['id'].replace('-', '')
 

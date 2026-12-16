@@ -21,7 +21,7 @@ from app.models.user import User
 from app.models.password_reset import PasswordResetToken
 from app.models.user_preferences import UserPreferences
 from app.core.config import settings
-from app.services.resend_email import resend_email_service
+from app.services.resend_email import resend_email_service, send_admin_notification
 from app.schemas.user import (
     UserCreate,
     UserLogin,
@@ -113,6 +113,10 @@ async def register(
         new_user.email,
         new_user.username
     )
+    background_tasks.add_task(
+        send_admin_notification, resend_email_service.send_new_user_notification,
+        user_id=str(new_user.id), username=new_user.username,
+    )
     
     # Create access token
     access_token = create_access_token(data={"sub": str(new_user.id)})
@@ -187,6 +191,7 @@ def login(
 async def google_login(
     request: Request,
     payload: GoogleTokenRequest,
+    background_tasks: BackgroundTasks,
     session: Session = Depends(get_session)
 ):
     """
@@ -256,6 +261,10 @@ async def google_login(
 
         # Send welcome email
         await resend_email_service.send_welcome(user.email, user.username)
+        background_tasks.add_task(
+            send_admin_notification, resend_email_service.send_new_user_notification,
+            user_id=str(user.id), username=user.username,
+        )
 
     # Check if user is active (not banned)
     if not user.is_active:

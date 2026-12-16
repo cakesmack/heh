@@ -2,7 +2,7 @@ import pytest
 from datetime import datetime, timedelta
 from uuid import uuid4
 from unittest.mock import patch, AsyncMock
-from sqlmodel import SQLModel, Session, create_engine
+from sqlmodel import SQLModel, Session, create_engine, select
 from sqlalchemy.pool import StaticPool
 from fastapi.testclient import TestClient
 
@@ -42,7 +42,8 @@ def client_fixture(test_db: Session):
     yield client
     app.dependency_overrides.clear()
 
-def test_clean_event_submission_instant_publishing(client: TestClient, test_db: Session):
+@pytest.mark.parametrize("recurring", [False, True])
+def test_clean_event_submission_instant_publishing(client: TestClient, test_db: Session, recurring):
     # Regular user with 0 prior events and trust_level=0 (probation gate removed)
     user_id = str(uuid4()).replace('-', '')
     user = User(
@@ -86,6 +87,8 @@ def test_clean_event_submission_instant_publishing(client: TestClient, test_db: 
         'price': '10.00',
     }
 
+    if recurring:
+        event_payload.update(is_recurring=True, weekdays=[3], recurrence_end_date="2026-09-30T22:00:00Z")
     mock_send_published = AsyncMock(return_value=True)
     mock_send_approved = AsyncMock(return_value=True)
 
@@ -99,7 +102,12 @@ def test_clean_event_submission_instant_publishing(client: TestClient, test_db: 
     assert data['title'] == 'Highland Summer Acoustic Folk Night'
 
     # Check notification was dispatched
-    assert mock_send_published.called or mock_send_approved.called
+    mock_send_published.assert_awaited_once()
+    mock_send_approved.assert_awaited_once()
+    parent_id = data["id"].replace("-", "")
+    assert mock_send_published.await_args.kwargs["event_id"] == parent_id
+    if recurring:
+        assert len(test_db.exec(select(Event).where(Event.parent_event_id == parent_id)).all()) >= 2
 
 
 def test_profanity_event_quarantine_in_pending_review(client: TestClient, test_db: Session):
