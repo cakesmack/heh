@@ -33,25 +33,12 @@ def list_organizers(
     """
     List organizers with optional filtering.
     """
-    # Base query selecting Organizer and counting distinct event titles
-    # Outer join ensures we get organizers even if they have zero upcoming events
-    query = (
-        select(Organizer, func.count(func.distinct(Event.title)).label("computed_count"))
-        .outerjoin(
-            Event,
-            (Event.organizer_profile_id == Organizer.id) &
-            (Event.date_end >= datetime.utcnow()) &
-            (Event.status == "published") &
-            (Event.is_cancelled == False)
-        )
-    )
-    
-    # Apply Filters
+    filters = []
     if user_id:
         from sqlmodel import or_
         user_uuid = normalize_uuid(user_id)
         member_subquery = select(GroupMember.group_id).where(GroupMember.user_id == user_uuid)
-        query = query.where(
+        filters.append(
             or_(
                 Organizer.user_id == user_uuid,
                 Organizer.id.in_(member_subquery)
@@ -59,30 +46,38 @@ def list_organizers(
         )
     
     if city:
-        query = query.where(Organizer.city == city)
+        filters.append(Organizer.city == city)
     
     if group_type:
-        query = query.where(Organizer.group_type == group_type)
+        filters.append(Organizer.group_type == group_type)
 
-    # Grouping and Sorting
-    query = query.group_by(Organizer.id)
-    query = query.order_by(func.count(func.distinct(Event.title)).desc(), Organizer.name.asc())
-
-    # Count total (distinct organizers)
-    count_query = select(func.count(func.distinct(Organizer.id))).select_from(query.subquery())
+    # Events affect ranking only. Count the same filtered organizers once, before pagination.
+    count_query = select(func.count()).select_from(Organizer).where(*filters)
     total = session.exec(count_query).one()
-    
-    # Pagination
-    query = query.offset(skip).limit(limit)
-    
-    # Execute query
+
+    upcoming = func.count(func.distinct(Event.title)).label("computed_count")
+    query = (
+        select(Organizer, upcoming)
+        .outerjoin(
+            Event,
+            (Event.organizer_profile_id == Organizer.id) &
+            (Event.date_end >= datetime.utcnow()) &
+            (Event.status == "published") &
+            (Event.is_cancelled == False)
+        )
+        .where(*filters)
+        .group_by(Organizer.id)
+        .order_by(upcoming.desc(), Organizer.name.asc())
+        .offset(skip).limit(limit)
+    )
     results = session.exec(query).all()
     
     final_organizers = []
     for org, count in results:
-        # Populate the field for the response schema
-        org.upcoming_events_count = count or 0
-        final_organizers.append(org)
+        # Keep the computed count off the mapped object and the session's dirty set.
+        response = OrganizerResponse.model_validate(org)
+        response.upcoming_events_count = count or 0
+        final_organizers.append(response)
     
     return OrganizerListResponse(
         organizers=final_organizers,

@@ -60,13 +60,16 @@ def test_sampling_streams_counts_and_never_logs_identifiers(monkeypatch, caplog)
     assert all(message is chunks[index % 3] for index, message in enumerate(sent))
     record = json.loads(caplog.records[0].message.split("memory_diagnostic ")[1])
     assert record["endpoint"] == "/api/events/*"
+    assert record["request_count"] == 1
+    assert middleware.request_count == 1000
     assert record["response_bytes"] == 5 and record["status"] == 200
     assert record["inflight_start"] == 1 and record["inflight_end"] == 1
     assert "secret" not in caplog.text and "private" not in caplog.text
     assert middleware.inflight == 0
     # State consists only of fixed configuration and scalar counters, not requests.
     assert set(middleware.__dict__) == {
-        "app", "enabled", "interval_seconds", "engine", "limiter", "last_sample_at", "inflight"
+        "app", "enabled", "interval_seconds", "engine", "limiter", "last_sample_at", "inflight",
+        "request_count",
     }
     clock[0] = 60
     complete(middleware(scope, receive, send))
@@ -88,12 +91,18 @@ def test_failures_release_inflight_and_log_without_exception_details(monkeypatch
 
 def test_snapshot_reports_counts_without_exposing_cache_contents(monkeypatch):
     monkeypatch.setattr(diagnostics, "current_rss_bytes", lambda: 4096)
+    status = io.StringIO("Name: private\nVmHWM: 12 kB\nThreads: 8\n" + "x" * 5000)
+    read = Mock(wraps=status.read)
+    status.read = read
+    monkeypatch.setattr("builtins.open", lambda *args, **kwargs: status)
     pool = SimpleNamespace(size=lambda: 50, checkedout=lambda: 2, overflow=lambda: 0)
     engine = SimpleNamespace(pool=pool, _compiled_cache={"private query": object()})
     limiter = SimpleNamespace(_storage=SimpleNamespace(
         storage={"private IP": 1}, expirations={}, events={}, locks={}
     ))
     result = diagnostics.memory_snapshot(engine, limiter)
+    read.assert_called_once_with(4096)
+    assert result["peak_rss_bytes"] == 12288 and result["threads"] == 8
     assert result["pool_size"] == 50 and result["pool_checkedout"] == 2
     assert result["rss_bytes"] == 4096 and result["compiled_cache_entries"] == 1
     assert result["rate_limit_storage_keys"] == 1
@@ -106,6 +115,11 @@ def test_linux_rss_is_current_resident_pages_and_missing_proc_is_safe(monkeypatc
     assert diagnostics.current_rss_bytes() == 50 * 4096
     monkeypatch.setattr("builtins.open", Mock(side_effect=OSError()))
     assert diagnostics.current_rss_bytes() is None
+
+
+@pytest.mark.parametrize("path", ["/api/organizers", "/api/notifications", "/api/sellers/status"])
+def test_incident_paths_use_fixed_labels(path):
+    assert diagnostics.endpoint_group(path + "/") == path
 
 
 @pytest.mark.parametrize("path", ["/api/auth/login", "/api/webhooks/stripe", "/health", "/api/events/id/claim"])

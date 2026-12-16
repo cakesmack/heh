@@ -24,6 +24,7 @@ def endpoint_group(path):
         "/api/events", "/api/events/top", "/api/events/promoted", "/api/venues",
         "/api/collections", "/api/analytics/trending", "/api/analytics/track", "/api/locations",
         "/api/events/map", "/api/map/events",
+        "/api/organizers", "/api/notifications", "/api/sellers/status",
     }:
         return path
     if path.startswith("/api/recommendations/") or path == "/api/recommendations":
@@ -39,6 +40,17 @@ def endpoint_group(path):
 
 def memory_snapshot(engine, limiter):
     result = {"rss_bytes": current_rss_bytes(), "allocated_blocks": sys.getallocatedblocks()}
+    # Linux high-water mark captures peaks between samples. Read only a fixed
+    # prefix and never log the raw process status.
+    try:
+        with open("/proc/self/status", encoding="ascii", errors="replace") as status:
+            for line in status.read(4096).splitlines():
+                if line.startswith("VmHWM:"):
+                    result["peak_rss_bytes"] = int(line.split()[1]) * 1024
+                elif line.startswith("Threads:"):
+                    result["threads"] = int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
     # Counts only: no SQL, connection strings, IP keys, or cached payloads.
     try:
         pool = engine.pool
@@ -73,11 +85,13 @@ class MemoryDiagnosticsMiddleware:
         self.limiter = limiter
         self.last_sample_at = float("-inf")
         self.inflight = 0
+        self.request_count = 0
 
     async def __call__(self, scope, receive, send):
         if not self.enabled or scope["type"] != "http":
             return await self.app(scope, receive, send)
         self.inflight += 1
+        self.request_count += 1
         try:
             endpoint = endpoint_group(scope.get("path", ""))
             started = time.monotonic()
@@ -102,6 +116,7 @@ class MemoryDiagnosticsMiddleware:
             finally:
                 logger.info("memory_diagnostic %s", json.dumps({
                     "pid": os.getpid(), "endpoint": endpoint, "status": status,
+                    "request_count": self.request_count,
                     "elapsed_ms": round((time.monotonic() - started) * 1000),
                     "response_bytes": response_bytes,
                     "inflight_start": inflight_start, "inflight_end": self.inflight,
