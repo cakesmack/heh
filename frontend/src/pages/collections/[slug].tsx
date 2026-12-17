@@ -7,7 +7,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useRouter } from 'next/router';
 import Head from 'next/head';
 import Link from 'next/link';
-import { collectionsAPI, eventsAPI, API_BASE_URL } from '@/lib/api';
+import { collectionsAPI, API_BASE_URL } from '@/lib/api';
 import { getDateRangeFromFilter } from '@/lib/dateUtils';
 import { EventList } from '@/components/events/EventList';
 import { eventDateContext } from '@/lib/eventDateDisplay';
@@ -15,84 +15,20 @@ import { Spinner } from '@/components/common/Spinner';
 import { DateFilterPills } from '@/components/events/DateFilterPills';
 import { CategoryFilterPills } from '@/components/categories/CategoryFilterPills';
 import type { Metadata, GetServerSideProps } from 'next';
-import type { Collection, EventFilter, EventResponse } from '@/types';
+import type { Collection, EventResponse } from '@/types';
 import { optimizeImage } from '@/utils/imageOptimizer';
 
 const EVENTS_PER_PAGE = 24;
 
-/**
- * Convert the collection's filter_params JSON into an EventFilter object.
- */
-function buildEventFilter(params: Record<string, any>): EventFilter {
-    const filter: EventFilter = {};
-
-    if (params.category) {
-        // category is stored as an array; join for the API which expects a comma string
-        filter.category = Array.isArray(params.category)
-            ? params.category.join(',') as any
-            : params.category;
-    }
-    if (params.category_ids) {
-        filter.category_ids = Array.isArray(params.category_ids)
-            ? params.category_ids
-            : params.category_ids.split(',');
-    }
-    if (params.organizer_profile_ids) {
-        filter.organizer_profile_ids = Array.isArray(params.organizer_profile_ids)
-            ? params.organizer_profile_ids.join(',')
-            : params.organizer_profile_ids;
-    }
-    if (params.q) filter.q = params.q;
-    if (params.combine_operator) filter.combine_operator = params.combine_operator;
-
-    if (params.age_restriction) filter.age_restriction = params.age_restriction;
-
-    // Price handling: 'free' → price_max: 0
-    if (params.price === 'free') {
-        filter.price_max = 0;
-    }
-
-    // Recurrence
-    if (params.is_recurring === true) filter.is_recurring = true;
-    if (params.is_recurring === false) filter.is_recurring = false;
-
-    // Date range
-    if (params.date === 'custom') {
-        if (params.date_from) filter.date_from = params.date_from;
-        if (params.date_to) filter.date_to = params.date_to;
-    } else if (params.date) {
-        const range = getDateRangeFromFilter(params.date, params.date_from, params.date_to);
-        if (range.date_from) filter.date_from = range.date_from;
-        if (range.date_to) filter.date_to = range.date_to;
-    }
-
-    // Exclusion filters
-    if (params.exclude_age_restrictions) {
-        filter.exclude_age_restrictions = Array.isArray(params.exclude_age_restrictions)
-            ? params.exclude_age_restrictions
-            : params.exclude_age_restrictions.split(',');
-    }
-    if (params.exclude_event_ids) {
-        filter.exclude_event_ids = Array.isArray(params.exclude_event_ids)
-            ? params.exclude_event_ids
-            : params.exclude_event_ids.split(',');
-    }
-
-    return filter;
-}
-
-/**
- * Merge base collection filters with user-facing interactive filters.
- */
-function mergeFilters(base: EventFilter, user: EventFilter): EventFilter {
-    const merged = { ...base, ...user };
-
-    // Special logic for keywords: Append user keywords to base keywords
-    if (base.q && user.q && base.q !== user.q) {
-        merged.q = `${base.q} ${user.q}`;
-    }
-
-    return merged;
+// The server owns collection matching. Only relative dates need the visitor's timezone.
+function collectionDates(collection: Collection | null) {
+    const params = collection?.filter_params || {};
+    const relative = params.date && params.date !== 'custom'
+        ? getDateRangeFromFilter(params.date, params.date_from, params.date_to) : {};
+    return {
+        date_from: collection?.fixed_start_date || params.date_from || relative.date_from,
+        date_to: collection?.fixed_end_date || params.date_to || relative.date_to,
+    };
 }
 
 export interface CollectionPageProps {
@@ -228,7 +164,7 @@ export default function CollectionPage({ initialCollection }: CollectionPageProp
     const [total, setTotal] = useState(0);
     const [eventsLoading, setEventsLoading] = useState(false);
     const [eventsError, setEventsError] = useState<string | null>(null);
-    const [currentFilters, setCurrentFilters] = useState<EventFilter>({});
+    const dates = useMemo(() => collectionDates(collection), [collection]);
 
     // Client-side filter state
     const [selectedCategoryId, setSelectedCategoryId] = useState<number | string | null>(null);
@@ -316,8 +252,7 @@ export default function CollectionPage({ initialCollection }: CollectionPageProp
     const loadMoreRef = useRef<HTMLDivElement>(null);
     const [isLoadingMore, setIsLoadingMore] = useState(false);
 
-    // Prevent infinite loop on fetchEvents
-    const initialFiltersSet = useRef(false);
+    const requestId = useRef(0);
 
     // Fetch collection by slug (fallback/hydration if not provided via SSR or if route changes)
     useEffect(() => {
@@ -326,8 +261,6 @@ export default function CollectionPage({ initialCollection }: CollectionPageProp
             setCollectionLoading(false);
             return;
         }
-
-        initialFiltersSet.current = false;
 
         const fetchCollection = async () => {
             setCollectionLoading(true);
@@ -392,51 +325,40 @@ export default function CollectionPage({ initialCollection }: CollectionPageProp
         }
     }, [collection?.id]);
 
-    // Fetch events when collection is loaded
-    const fetchEvents = useCallback(async (filters: EventFilter, append = false, skipOverride?: number) => {
-        if (append) {
+    const fetchEvents = useCallback(async (skip = 0) => {
+        if (!currentSlug) return;
+        const request = ++requestId.current;
+        if (skip) {
             setIsLoadingMore(true);
         } else {
             setEventsLoading(true);
             setEvents([]);
+            setTotal(0);
         }
         setEventsError(null);
-
         try {
-            console.log("SENDING TO API:", filters);
-            const response = await eventsAPI.list({
-                ...filters,
-                limit: EVENTS_PER_PAGE,
-                skip: append ? (skipOverride !== undefined ? skipOverride : 0) : 0,
+            const response = await collectionsAPI.getEvents(currentSlug, {
+                cards: true, limit: EVENTS_PER_PAGE, skip, ...dates,
             });
-
-            if (append) {
-                setEvents(prev => [...prev, ...response.events]);
-            } else {
-                setEvents(response.events);
-            }
+            if (request !== requestId.current) return;
+            setEvents(prev => skip ? [...prev, ...response.events] : response.events);
             setTotal(response.total);
-            setCurrentFilters(filters);
         } catch (err) {
-            setEventsError(err instanceof Error ? err.message : 'Failed to fetch events');
+            if (request === requestId.current) {
+                setEventsError(err instanceof Error ? err.message : 'Failed to fetch events');
+            }
         } finally {
-            setEventsLoading(false);
-            setIsLoadingMore(false);
+            if (request === requestId.current) {
+                setEventsLoading(false);
+                setIsLoadingMore(false);
+            }
         }
-    }, []);
+    }, [currentSlug, dates]);
 
     useEffect(() => {
         if (!collection) return;
-
-        const baseFilters = (collection.filter_params && Object.keys(collection.filter_params).length > 0)
-            ? buildEventFilter(collection.filter_params)
-            : {};
-
-        if (collection.organizer_profile_ids && collection.organizer_profile_ids.length > 0) {
-            baseFilters.organizer_profile_ids = collection.organizer_profile_ids.join(',');
-        }
-
-        fetchEvents(baseFilters);
+        fetchEvents();
+        return () => { requestId.current++; };
     }, [collection, fetchEvents]);
 
     // Infinite scroll observer
@@ -447,7 +369,7 @@ export default function CollectionPage({ initialCollection }: CollectionPageProp
         const observer = new IntersectionObserver(
             (entries) => {
                 if (entries[0].isIntersecting && hasMore && !isLoadingMore) {
-                    fetchEvents(currentFilters, true, events.length);
+                    fetchEvents(events.length);
                 }
             },
             { threshold: 0.1, rootMargin: '100px' }
@@ -455,7 +377,7 @@ export default function CollectionPage({ initialCollection }: CollectionPageProp
 
         observer.observe(loadMoreRef.current);
         return () => observer.disconnect();
-    }, [events.length, total, isLoadingMore, eventsLoading, currentFilters, fetchEvents]);
+    }, [events.length, total, isLoadingMore, eventsLoading, fetchEvents]);
 
     const hasMore = events.length < total;
 
@@ -673,7 +595,8 @@ export default function CollectionPage({ initialCollection }: CollectionPageProp
                             ? "This Weekend's Events"
                             : "All Upcoming Events"}
                         <span className="ml-2.5 text-sm font-normal text-gray-500">
-                            ({displayedEvents.length}{displayedEvents.length !== events.length ? ` of ${events.length}` : ''})
+                            ({selectedCategoryId !== null || selectedDateFilter !== 'all' || selectedVenue !== 'all'
+                                ? `${displayedEvents.length} shown of ${total}` : total})
                         </span>
                     </h2>
 
@@ -698,7 +621,7 @@ export default function CollectionPage({ initialCollection }: CollectionPageProp
                     </div>
                 ) : (
                     <>
-                        <EventList events={displayedEvents} isLoading={eventsLoading} error={eventsError} dateContext={selectedDateFilter !== 'all' ? eventDateContext({ date: selectedDateFilter === 'this-weekend' ? 'weekend' : selectedDateFilter }) : eventDateContext(currentFilters)} />
+                        <EventList events={displayedEvents} isLoading={eventsLoading} error={eventsError} dateContext={selectedDateFilter !== 'all' ? eventDateContext({ date: selectedDateFilter === 'this-weekend' ? 'weekend' : selectedDateFilter }) : eventDateContext(dates)} />
 
                         {/* Infinite Scroll Sentinel */}
                         {hasMore && !eventsLoading && !eventsError && (

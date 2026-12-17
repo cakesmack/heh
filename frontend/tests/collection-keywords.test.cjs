@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
 
-function load(file, imports = {}, initial = []) {
+function load(file, imports = {}, initial = [], globals = {}) {
   const state = [...initial];
   let cursor = 0, effects = [];
   const react = {
@@ -16,11 +16,12 @@ function load(file, imports = {}, initial = []) {
       return [state[index], value => { state[index] = typeof value === 'function' ? value(state[index]) : value; }];
     },
     useRef: value => ({ current: value }), useEffect: effect => effects.push(effect),
+    useCallback: fn => fn, useMemo: fn => fn(),
   };
   const module = { exports: {} };
   vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname, '../src', file), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
-  }).outputText, { module, exports: module.exports, React: react, console, URLSearchParams, require(name) {
+  }).outputText, { ...globals, module, exports: module.exports, React: react, console, URLSearchParams, require(name) {
     if (name === 'react') return react;
     if (name in imports) return imports[name];
     throw new Error(`Unexpected collection-test import ${name}`);
@@ -121,4 +122,51 @@ test('actual admin preview submits the same collection rules without exclusions 
   assert.equal(data.fixed_start_date, '2030-12-01');
   assert.equal(edit.calls.update, undefined);
   assert.equal(edit.calls.create, undefined);
+});
+
+test('public collection uses the saved rules and full total across infinite scroll and local filters', async () => {
+  const calls = [];
+  let intersect;
+  const initialCollection = { title: 'Winter', slug: 'winter', enable_venue_filter: true,
+    venues: [{ name: 'Hall' }], filter_params: { q: 'christmas', keywords: ['christmas', 'hogmanay'], combine_operator: 'or' } };
+  const rows = Array.from({ length: 25 }, (_, i) => ({ id: i, venue_name: i === 24 ? 'Hall' : 'Square',
+    category_id: 'music', date_start: '2030-12-31T18:00:00Z', title: i === 24 ? 'Hogmanay' : 'Christmas' }));
+  const page = load('pages/collections/[slug].tsx', {
+    'next/router': { useRouter: () => ({ query: { slug: 'winter' } }) },
+    'next/head': 'head', 'next/link': 'link',
+    '@/lib/api': { collectionsAPI: { getEvents: async (slug, params) => {
+      calls.push([slug, params.skip, params.limit, params.cards]);
+      return { events: rows.slice(params.skip, params.skip + params.limit), total: rows.length };
+    } } },
+    '@/lib/dateUtils': { getDateRangeFromFilter: () => ({ date_from: '2030-12-31', date_to: '2031-01-01' }) },
+    '@/lib/eventDateDisplay': { eventDateContext: x => x },
+    '@/components/events/EventList': { EventList: 'events' }, '@/components/common/Spinner': { Spinner: 'spinner' },
+    '@/components/events/DateFilterPills': { DateFilterPills: 'dates' },
+    '@/components/categories/CategoryFilterPills': { CategoryFilterPills: 'categories' },
+    '@/utils/imageOptimizer': { optimizeImage: x => x },
+  }, [], { process: { env: {} }, IntersectionObserver: class {
+    constructor(callback) { intersect = () => callback([{ isIntersecting: true }]); }
+    observe() {}
+  } });
+  const render = () => nodes(page.render({ initialCollection }));
+  render();
+  page.effect(2);
+  await new Promise(setImmediate);
+  const first = render();
+  assert.equal(first.find(n => n.type === 'events').props.events.length, 24);
+  assert.ok(first.some(n => n.type === 'h2' && text(n).includes('25')));
+  first.find(n => n.type === 'select').props.onChange({ target: { value: 'Hall' } });
+  first.find(n => n.type === 'categories').props.onSelectCategory('music');
+  first.find(n => n.type === 'dates').props.onSelectFilter('today');
+  const filtered = render();
+  assert.equal(filtered.find(n => n.type === 'events').props.events.length, 0);
+  filtered.find(n => n.props.ref).props.ref.current = {};
+  page.effect(3);
+  intersect();
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [['winter', 0, 24, true], ['winter', 24, 24, true]]);
+  const last = render();
+  assert.equal(last.find(n => n.type === 'events').props.events[0].title, 'Hogmanay');
+  assert.ok(last.some(n => n.type === 'h2' && text(n).includes('1 shown of 25')));
+  assert.ok(!last.some(n => n.props.ref));
 });

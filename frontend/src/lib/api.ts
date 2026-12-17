@@ -1656,9 +1656,9 @@ export const collectionsAPI = {
   /**
    * Get populated events for a collection by its URL slug
    */
-  getEvents: async (slug: string, params?: { skip?: number; limit?: number }): Promise<{ events: any[]; total: number; skip: number; limit: number }> => {
+  getEvents: async (slug: string, params?: { skip?: number; limit?: number; cards?: boolean; date_from?: string; date_to?: string }) => {
     const query = params ? buildQueryString(params) : '';
-    return apiFetch<{ events: any[]; total: number; skip: number; limit: number }>(`/api/collections/slug/${slug}/events${query}`, {}, false);
+    return apiFetch<EventListResponse>(`/api/collections/slug/${slug}/events${query}`, {}, !!params?.cards);
   },
 };
 

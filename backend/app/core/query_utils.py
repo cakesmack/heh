@@ -22,7 +22,8 @@ def deduplicate_recurring_events(
     offset: int = 0,
     order_by_featured: bool = True,
     sort_field: str = "date",  # "date", "created", or "date_desc"
-    excluded_series_ids: Optional[List[str]] = None
+    excluded_series_ids: Optional[List[str]] = None,
+    stable_pagination: bool = False,
 ) -> tuple[List[Event], int]:
     """
     Deduplicate recurring events, showing only one event per series.
@@ -107,6 +108,9 @@ def deduplicate_recurring_events(
         else:
             events_query = events_query.order_by(Event.date_start.asc())
 
+        if stable_pagination:
+            events_query = events_query.order_by(Event.id)
+
         # Apply pagination
         if offset:
             events_query = events_query.offset(offset)
@@ -159,6 +163,9 @@ def deduplicate_recurring_events(
             query = query.order_by(func.max(Event.date_start).desc())
         else:
             query = query.order_by(func.min(Event.date_start).asc())
+
+        if stable_pagination:
+            query = query.order_by(Event.id)
 
         # Apply pagination
         if offset:

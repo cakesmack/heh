@@ -8,7 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from app.core.database import get_session
 from app.core.category_filters import event_category_filter
 from app.core.event_text_search import collection_keywords, event_text_search_condition
-from app.core.security import get_current_user
+from app.core.security import get_current_user, get_current_user_optional
 from app.core.utils import normalize_uuid, generate_seo_slug
 from app.models.user import User
 from app.models.collection import Collection
@@ -248,15 +248,26 @@ def get_collection_by_slug(
     return CollectionSchema(**data)
 
 
-def collection_event_results(collection: Collection, session: Session, skip: int, limit: int):
+def collection_event_results(collection: Collection, session: Session, skip: int, limit: int,
+                             *, cards: bool = False, current_user: Optional[User] = None):
     query = build_collection_events_query(collection, session)
     from app.core.query_utils import deduplicate_recurring_events
     from app.core.occurrences import display_event, event_now
-    events, total = deduplicate_recurring_events(session, query, limit=limit, offset=skip)
+    if cards:
+        # Preserve public listing eligibility without changing preview or venue matching.
+        query = query.where(Event.is_cancelled == False)
+    events, total = deduplicate_recurring_events(session, query, limit=limit, offset=skip,
+                                                 stable_pagination=True)
     params = collection.filter_params or {}
     lower = collection.fixed_start_date or params.get("date_from") or event_now()
     upper = collection.fixed_end_date or params.get("date_to")
-    return {"events": [display_event(e, lower, upper) for e in events], "total": total, "skip": skip, "limit": limit}
+    if cards:
+        from app.api.events import build_event_response
+        rows = [build_event_response(e, session, current_user=current_user, date_from=lower,
+                                     date_to=upper, resolve_series=False) for e in events]
+    else:
+        rows = [display_event(e, lower, upper) for e in events]
+    return {"events": rows, "total": total, "skip": skip, "limit": limit}
 
 
 @router.post("/preview-events")
@@ -277,7 +288,11 @@ def get_collection_events(
     slug: str,
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=24, ge=1, le=1000),
-    session: Session = Depends(get_session)
+    session: Session = Depends(get_session),
+    cards: bool = False,
+    date_from: Optional[datetime] = None,
+    date_to: Optional[datetime] = None,
+    current_user: Optional[User] = Depends(get_current_user_optional),
 ):
     """
     Get populated events for a specific collection by URL slug.
@@ -290,7 +305,19 @@ def get_collection_events(
     if not collection:
         raise HTTPException(status_code=404, detail="Collection not found")
 
-    return collection_event_results(collection, session, skip, limit)
+    params = collection.filter_params or {}
+    # The old public page also accepted organizer restrictions stored only in filter_params.
+    if cards and not collection.organizer_profile_ids and params.get("organizer_profile_ids"):
+        ids = params["organizer_profile_ids"]
+        if isinstance(ids, str):
+            ids = [value.strip() for value in ids.split(",") if value.strip()]
+        collection = collection.model_copy(update={"organizer_profile_ids": ids})
+    # Relative presets are resolved in the visitor's timezone. Keep stored bounds authoritative.
+    if cards and params.get("date") not in (None, "custom") and (date_from or date_to):
+        collection = collection.model_copy(update={"filter_params": {
+            "date_from": date_from, "date_to": date_to, **params,
+        }})
+    return collection_event_results(collection, session, skip, limit, cards=cards, current_user=current_user)
 
 @router.post("", response_model=CollectionSchema, status_code=status.HTTP_201_CREATED)
 def create_collection(

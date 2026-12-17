@@ -12,7 +12,7 @@ from starlette.requests import Request
 
 import app.models
 from app.api.collections import (build_collection_events_query, create_collection, update_collection,
-                                get_collection_events, preview_collection_events)
+                                get_collection_events, get_collection_venues, preview_collection_events)
 from app.api.events import list_events
 from app.core.event_text_search import collection_keywords, event_text_search_condition
 from app.models.event import Event
@@ -209,3 +209,64 @@ def test_existing_collection_cancelled_eligibility_is_not_changed(data):
     # it is published-only; the anonymous public list also excludes cancellations.
     row = event(data, title='Christmas', is_cancelled=True)
     assert matches(data, {'q': 'Christmas'}) == {row.id}
+
+
+def test_public_cards_page_all_terms_with_total_and_matching_venues(data):
+    session, _, category = data
+    saved = collection({'keywords': ['christmas', 'xmas', 'hogmanay', 'new year'],
+                        'q': 'christmas', 'combine_operator': 'or'})
+    session.add(saved)
+    session.commit()
+    early = {event(data, title='CHRISTMAS concert', location_name='Early Hall').id for _ in range(25)}
+    late = dict(date_start=datetime(2030, 12, 31, 18), date_end=datetime(2030, 12, 31, 23),
+                location_name='Late Hall')
+    later = {event(data, title='Hogmanay', **late).id,
+             event(data, description='A NEW YEAR party', **late).id,
+             event(data, tags=['xmas'], **late).id}
+    event(data, title='New exhibition', description='all year', location_name='Unrelated')
+    event(data, title='Hogmanay', is_cancelled=True, **late)
+
+    def page(skip):
+        return get_collection_events(saved.slug, skip=skip, limit=24, session=session,
+                                     cards=True, current_user=None)
+
+    first, second = page(0), page(24)
+    assert first['total'] == second['total'] == 28
+    assert len(first['events']) == 24 and len(second['events']) == 4
+    assert {row.id.hex for row in first['events'] + second['events']} == early | later
+    assert {row.id.hex for row in second['events'] if row.venue_name == 'Late Hall'} == later
+    assert all(row.category.slug == category.slug for row in first['events'])
+    venues, total = get_collection_venues(saved, session)
+    assert total == 2 and [v.name for v in venues] == ['Early Hall', 'Late Hall']
+
+
+def test_public_cards_respect_all_terms_and_relative_dates_without_mutating_filters(data):
+    session = data[0]
+    params = {'date': 'weekend', 'keywords': ['ceilidh', 'new year'], 'combine_operator': 'and'}
+    saved = collection(params)
+    session.add(saved)
+    session.commit()
+    wanted = event(data, title='Ceilidh', tags=['new-year'])
+    event(data, title='Ceilidh')
+    event(data, title='Ceilidh', description='New Year', date_start=datetime(2030, 12, 20, 18),
+          date_end=datetime(2030, 12, 20, 21))
+    result = get_collection_events(saved.slug, skip=0, limit=24, session=session, cards=True,
+                                   date_from=datetime(2030, 12, 5), date_to=datetime(2030, 12, 6),
+                                   current_user=None)
+    assert result['total'] == 1 and result['events'][0].id.hex == wanted.id
+    assert saved.filter_params == params and not session.dirty
+
+
+def test_public_cards_keep_legacy_organizer_boundary_with_any_keyword(data):
+    session = data[0]
+    host = uuid4().hex
+    saved = collection({'organizer_profile_ids': [host], 'keywords': ['dance', 'music night'],
+                        'combine_operator': 'or'})
+    session.add(saved)
+    session.commit()
+    wanted = event(data, title='Music night', organizer_profile_id=host)
+    event(data, title='Dance', organizer_profile_id=uuid4().hex)
+    result = get_collection_events(saved.slug, skip=0, limit=24, session=session,
+                                   cards=True, current_user=None)
+    assert result['total'] == 1 and result['events'][0].id.hex == wanted.id
+    assert saved.organizer_profile_ids is None
